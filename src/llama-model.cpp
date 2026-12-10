@@ -2189,7 +2189,84 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     load_tensors_hadamard();
 
+    post_load_tensors();
+
     return true;
+}
+
+ggml_tensor * llama_model_base::pack_weight_rows(const char * name, const std::vector<const ggml_tensor *> & srcs) {
+    if (srcs.size() < 2 || split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
+        return nullptr;
+    }
+
+    const ggml_tensor * t0 = srcs[0];
+    if (!t0 || !t0->buffer || !t0->data || t0->ne[2] != 1 || t0->ne[3] != 1 || !ggml_is_contiguous(t0)) {
+        return nullptr;
+    }
+
+    ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(t0->buffer);
+    if (!buft) {
+        return nullptr;
+    }
+    const char * buft_name = ggml_backend_buft_name(buft);
+    if (!buft_name || strstr(buft_name, "REPACK") != nullptr || strstr(buft_name, "Split") != nullptr) {
+        return nullptr;
+    }
+
+    const ggml_type type = t0->type;
+    const int64_t   ne0  = t0->ne[0];
+    int64_t total_ne1 = 0;
+
+    for (const ggml_tensor * s : srcs) {
+        if (!s || !s->buffer || ggml_backend_buffer_get_type(s->buffer) != buft || !s->data ||
+            s->type != type || s->ne[0] != ne0 || s->ne[2] != 1 || s->ne[3] != 1 ||
+            !ggml_is_contiguous(s)) {
+            return nullptr;
+        }
+        // skip if any source tensor carries external scales or Hadamard folding
+        if (w_scales.scale.find(s) != w_scales.scale.end() ||
+            w_scales.input_scale.find(s) != w_scales.input_scale.end() ||
+            hdmd.rot.find(s) != hdmd.rot.end() ||
+            hdmd.inv.find(s) != hdmd.inv.end()) {
+            return nullptr;
+        }
+        total_ne1 += s->ne[1];
+    }
+
+    ggml_init_params init_params = {
+        /*.mem_size   =*/ ggml_tensor_overhead(),
+        /*.mem_buffer =*/ NULL,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context_ptr ctx { ggml_init(init_params) };
+    if (!ctx) {
+        return nullptr;
+    }
+
+    ggml_tensor * dst = ggml_new_tensor_2d(ctx.get(), type, ne0, total_ne1);
+    ggml_set_name(dst, name);
+
+    ggml_backend_buffer_ptr buffer { ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft) };
+    if (!buffer) {
+        return nullptr;
+    }
+    ggml_backend_buffer_set_usage(buffer.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+
+    std::vector<uint8_t> tmp;
+    size_t offset = 0;
+    for (const ggml_tensor * s : srcs) {
+        const size_t nbytes = ggml_nbytes(s);
+        tmp.resize(nbytes);
+        ggml_backend_tensor_get(s, tmp.data(), 0, nbytes);
+        ggml_backend_tensor_set(dst, tmp.data(), offset, nbytes);
+        offset += nbytes;
+    }
+
+    std::vector<ggml_backend_buffer_ptr> buffers;
+    buffers.emplace_back(std::move(buffer));
+    pimpl->ctxs_bufs.emplace_back(std::move(ctx), std::move(buffers));
+
+    return dst;
 }
 
 // read and check the prism.hadamard metadata, and record the folded weights (load_tensors_hadamard makes the tensors)

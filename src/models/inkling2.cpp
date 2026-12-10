@@ -157,6 +157,57 @@ void llama_model_inkling2::load_arch_tensors(llama_model_loader &) {
     }
 }
 
+void llama_model_inkling2::post_load_tensors() {
+    const int n_phys = n_layer_phys();
+    packed_attn.assign(n_phys, {});
+
+    int n_packed_swa  = 0;
+    int n_packed_full = 0;
+
+    for (int ip = 0; ip < n_phys; ++ip) {
+        const auto & layer = layers[ip];
+        auto & pa = packed_attn[ip];
+
+        char name[GGML_MAX_NAME];
+        if (hparams.is_swa(ip)) {
+            snprintf(name, sizeof(name), "blk.%d.attn_qrgskv.weight", ip);
+            pa.w_qrgskv = pack_weight_rows(name, {
+                layer.wq, layer.attn_rel, layer.wqkv_gate, layer.attn_sink_proj, layer.wk, layer.wv
+            });
+            if (pa.w_qrgskv) {
+                n_packed_swa++;
+            } else {
+                // fallback: pack at least the query-side 4 projections if K/V differ in dtype/buffer
+                snprintf(name, sizeof(name), "blk.%d.attn_qrgs.weight", ip);
+                pa.w_qrgs = pack_weight_rows(name, {
+                    layer.wq, layer.attn_rel, layer.wqkv_gate, layer.attn_sink_proj
+                });
+            }
+        } else {
+            snprintf(name, sizeof(name), "blk.%d.attn_qrgs.weight", ip);
+            pa.w_qrgs = pack_weight_rows(name, {
+                layer.wq, layer.attn_rel, layer.wqkv_gate, layer.attn_sink_proj
+            });
+            snprintf(name, sizeof(name), "blk.%d.attn_kc.weight", ip);
+            pa.w_kc = pack_weight_rows(name, {
+                layer.wk, layer.attn_k_conv_proj
+            });
+            snprintf(name, sizeof(name), "blk.%d.attn_vc.weight", ip);
+            pa.w_vc = pack_weight_rows(name, {
+                layer.wv, layer.attn_v_conv_proj
+            });
+            if (pa.w_qrgs) {
+                n_packed_full++;
+            }
+        }
+    }
+
+    if (n_packed_swa > 0 || n_packed_full > 0) {
+        LLAMA_LOG_INFO("%s: inkling2 packed attention projections for %d SWA and %d full layers\n",
+                __func__, n_packed_swa, n_packed_full);
+    }
+}
+
 std::unique_ptr<llm_graph_context> llama_model_inkling2::build_arch_graph(const llm_graph_params & params) const {
     return std::make_unique<graph>(params);
 }
@@ -349,17 +400,92 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
 
     // self-attention
     {
-        ggml_tensor * Qcur = build_lora_mm(layer.wq, inputs[0]);
-        ggml_tensor * Kcur = convolve(build_lora_mm(layer.wk, inputs[1]), layer.attn_k_conv,
-                is_swa ? nullptr : build_lora_mm(layer.attn_k_conv_proj, inputs[1]), state, history, recr, 0);
-        ggml_tensor * Vcur = convolve(build_lora_mm(layer.wv, inputs[2]), layer.attn_v_conv,
-                is_swa ? nullptr : build_lora_mm(layer.attn_v_conv_proj, inputs[2]), state, history, recr, n_embd_k_gqa);
-        ggml_tensor * Rcur = build_lora_mm(layer.attn_rel, inputs[0]);
+        const auto & m_ink = static_cast<const llama_model_inkling2 &>(model);
+        const bool has_packed = loras->empty() && ip < (int) m_ink.packed_attn.size();
+        const llama_model_inkling2::packed_attn_layer empty_pa {};
+        const auto & pa = has_packed ? m_ink.packed_attn[ip] : empty_pa;
+        const bool shared_qkv_inp = inputs[1] == inputs[0] && inputs[2] == inputs[0];
 
-        Qcur = clip(ggml_reshape_3d(ctx0, Qcur, n_embd_head, n_head,    n_tokens), layer.attn_q_clip, hparams.f_qk_clip);
-        Kcur = clip(ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens), nullptr,           hparams.f_qk_clip);
+        auto make_cont = [&](ggml_tensor * t) {
+            return ggml_is_contiguous(t) ? t : ggml_cont(ctx0, t);
+        };
+
+        const int64_t n_q    = n_embd_head * n_head;
+        const int64_t n_r    = hparams.n_relative * n_head;
+        const int64_t n_s    = n_head;
+        const int64_t n_k    = n_embd_k_gqa;
+        const int64_t n_v    = n_embd_k_gqa;
+        const int64_t n_qrgs = n_q + n_r + n_q + n_s;
+
+        ggml_tensor * Qcur_raw = nullptr;
+        ggml_tensor * Rcur_raw = nullptr;
+        ggml_tensor * gate_raw = nullptr;
+        ggml_tensor * sink_raw = nullptr;
+        ggml_tensor * Kcur_raw = nullptr;
+        ggml_tensor * Vcur_raw = nullptr;
+        ggml_tensor * k_dyn    = nullptr;
+        ggml_tensor * v_dyn    = nullptr;
+
+        if (is_swa && pa.w_qrgskv && shared_qkv_inp) {
+            // Pass-0 SWA: all 6 projections [Q | R | gate | sink | K | V] in one matmul
+            ggml_tensor * proj = build_lora_mm(pa.w_qrgskv, inputs[0]);
+            const size_t nb1 = proj->nb[1];
+            const size_t el  = ggml_element_size(proj);
+            Qcur_raw = ggml_view_3d(ctx0, proj, n_embd_head,        n_head, n_tokens, el*n_embd_head,        nb1, 0);
+            Rcur_raw = ggml_view_3d(ctx0, proj, hparams.n_relative, n_head, n_tokens, el*hparams.n_relative, nb1, el*n_q);
+            gate_raw = ggml_view_2d(ctx0, proj, n_q,                        n_tokens,                        nb1, el*(n_q + n_r));
+            sink_raw = ggml_view_3d(ctx0, proj, 1,                  n_head, n_tokens, el,                    nb1, el*(n_q + n_r + n_q));
+            Kcur_raw = make_cont(ggml_view_2d(ctx0, proj, n_k,              n_tokens,                        nb1, el*n_qrgs));
+            Vcur_raw = make_cont(ggml_view_2d(ctx0, proj, n_v,              n_tokens,                        nb1, el*(n_qrgs + n_k)));
+        } else if (pa.w_qrgs || (is_swa && pa.w_qrgskv)) {
+            // Full layers & looped SWA passes: query-side [Q | R | gate | sink] in one matmul
+            ggml_tensor * w_q_side = pa.w_qrgs
+                    ? pa.w_qrgs
+                    : ggml_view_2d(ctx0, pa.w_qrgskv, n_embd, n_qrgs, pa.w_qrgskv->nb[1], 0);
+            ggml_tensor * proj = build_lora_mm(w_q_side, inputs[0]);
+            const size_t nb1 = proj->nb[1];
+            const size_t el  = ggml_element_size(proj);
+            Qcur_raw = ggml_view_3d(ctx0, proj, n_embd_head,        n_head, n_tokens, el*n_embd_head,        nb1, 0);
+            Rcur_raw = ggml_view_3d(ctx0, proj, hparams.n_relative, n_head, n_tokens, el*hparams.n_relative, nb1, el*n_q);
+            gate_raw = ggml_view_2d(ctx0, proj, n_q,                        n_tokens,                        nb1, el*(n_q + n_r));
+            sink_raw = ggml_view_3d(ctx0, proj, 1,                  n_head, n_tokens, el,                    nb1, el*(n_q + n_r + n_q));
+
+            if (!is_swa && pa.w_kc && pa.w_vc) {
+                const int64_t n_dyn = hparams.n_shortconv_l_cache * n_head_kv;
+                ggml_tensor * kc = build_lora_mm(pa.w_kc, inputs[1]);
+                ggml_tensor * vc = build_lora_mm(pa.w_vc, inputs[2]);
+                Kcur_raw = make_cont(ggml_view_2d(ctx0, kc, n_k,   n_tokens, kc->nb[1], 0));
+                k_dyn    = make_cont(ggml_view_2d(ctx0, kc, n_dyn, n_tokens, kc->nb[1], ggml_element_size(kc)*n_k));
+                Vcur_raw = make_cont(ggml_view_2d(ctx0, vc, n_v,   n_tokens, vc->nb[1], 0));
+                v_dyn    = make_cont(ggml_view_2d(ctx0, vc, n_dyn, n_tokens, vc->nb[1], ggml_element_size(vc)*n_v));
+            } else {
+                Kcur_raw = build_lora_mm(layer.wk, inputs[1]);
+                Vcur_raw = build_lora_mm(layer.wv, inputs[2]);
+                if (!is_swa) {
+                    k_dyn = build_lora_mm(layer.attn_k_conv_proj, inputs[1]);
+                    v_dyn = build_lora_mm(layer.attn_v_conv_proj, inputs[2]);
+                }
+            }
+        } else {
+            Qcur_raw = ggml_reshape_3d(ctx0, build_lora_mm(layer.wq, inputs[0]), n_embd_head, n_head, n_tokens);
+            Rcur_raw = ggml_reshape_3d(ctx0, build_lora_mm(layer.attn_rel, inputs[0]), hparams.n_relative, n_head, n_tokens);
+            gate_raw = build_lora_mm(layer.wqkv_gate, inputs[0]);
+            sink_raw = ggml_reshape_3d(ctx0, build_lora_mm(layer.attn_sink_proj, inputs[0]), 1, n_head, n_tokens);
+            Kcur_raw = build_lora_mm(layer.wk, inputs[1]);
+            Vcur_raw = build_lora_mm(layer.wv, inputs[2]);
+            if (!is_swa) {
+                k_dyn = build_lora_mm(layer.attn_k_conv_proj, inputs[1]);
+                v_dyn = build_lora_mm(layer.attn_v_conv_proj, inputs[2]);
+            }
+        }
+
+        ggml_tensor * Kcur = convolve(Kcur_raw, layer.attn_k_conv, k_dyn, state, history, recr, 0);
+        ggml_tensor * Vcur = convolve(Vcur_raw, layer.attn_v_conv, v_dyn, state, history, recr, n_embd_k_gqa);
+
+        ggml_tensor * Qcur = clip(Qcur_raw, layer.attn_q_clip, hparams.f_qk_clip);
+        Kcur = clip(ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens), nullptr, hparams.f_qk_clip);
         Vcur = ggml_rms_norm(ctx0, ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens), hparams.f_norm_rms_eps);
-        Rcur = clip(ggml_reshape_3d(ctx0, Rcur, hparams.n_relative, n_head, n_tokens), layer.attn_rel_clip, hparams.f_relative_clip);
+        ggml_tensor * Rcur = clip(Rcur_raw, layer.attn_rel_clip, hparams.f_relative_clip);
 
         if (!is_swa) {
             Qcur = ggml_mul(ctx0, Qcur, tau);
@@ -371,7 +497,7 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
         cb(Vcur, "Vcur", il);
         cb(Rcur, "Rcur", il);
 
-        ggml_tensor * sinks = ggml_reshape_3d(ctx0, build_lora_mm(layer.attn_sink_proj, inputs[0]), 1, n_head, n_tokens);
+        ggml_tensor * sinks = make_cont(sink_raw);
 
         // Rcur and the sinks first, so that the PAD, MUL_MAT and SUB below are consecutive and backends can fuse them
         ggml_build_forward_expand(gf, Rcur);
@@ -396,7 +522,7 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
                 nullptr, nullptr,
                 Qcur, Kcur, Vcur, bias, sinks, 1.0f/sqrtf(n_embd_head), il);
 
-        cur = ggml_mul(ctx0, cur, ggml_sigmoid(ctx0, build_lora_mm(layer.wqkv_gate, inputs[0])));
+        cur = ggml_mul(ctx0, cur, ggml_sigmoid(ctx0, gate_raw));
         cur = convolve(build_lora_mm(layer.wo, cur), layer.attn_post_conv, nullptr, state, history, recr, 2*n_embd_k_gqa);
         cb(cur, "attn_out", il);
     }

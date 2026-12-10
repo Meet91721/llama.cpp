@@ -2668,7 +2668,17 @@ struct llama_model_inkling2 : public llama_model_base {
     llama_model_inkling2(const struct llama_model_params & params) : llama_model_base(params) {}
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
+    void post_load_tensors() override;
     uint32_t graph_nodes_per_tensor() const override { return 32; }
+
+    // runtime-packed attention projection weights per physical layer (Option 1: shared-input GEMM packing)
+    struct packed_attn_layer {
+        ggml_tensor * w_qrgskv = nullptr; // SWA:  [Q | R | gate | sink | K | V]
+        ggml_tensor * w_qrgs   = nullptr; // Full: [Q | R | gate | sink]
+        ggml_tensor * w_kc     = nullptr; // Full: [K | attn_k_conv_proj]
+        ggml_tensor * w_vc     = nullptr; // Full: [V | attn_v_conv_proj]
+    };
+    std::vector<packed_attn_layer> packed_attn;
 
     // the layers stored in the file
     virtual int n_layer_phys() const { return hparams.n_layer(); }
